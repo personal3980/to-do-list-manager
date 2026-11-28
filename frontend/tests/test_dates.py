@@ -37,6 +37,8 @@ def test_leap_day_and_year_end_survive_reload(page, site):
 
 @pytest.mark.parametrize('due', ['2026-02-29', '2026-02-31', '0000-01-01', '2026-13-01'])
 def test_impossible_saved_dates_do_not_display_as_a_different_day(page, site, due):
-    open_tasks(page, site, [task('Invalid date', due)])
+    open_tasks(page, site, [])
+    page.evaluate('([key, tasks]) => localStorage.setItem(key, JSON.stringify(tasks))', [KEY, [task('Invalid date', due)]])
+    page.locator('#import-browser').click()
     expect(page.locator('#storage-error')).to_be_visible()
-    expect(page.locator('#add-task')).to_be_disabled()
+    expect(page.locator('#add-task')).to_be_enabled()

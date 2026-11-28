@@ -25,6 +25,7 @@ $(function () {
     // which does not reload the document or rerun its ready handler.
     window.addEventListener('hashchange', readResetLink);
   }
+  if (mode === 'login' && new URLSearchParams(location.search).has('expired')) message('Your session has expired. Please log in again.', true);
   if (mode === 'login' && new URLSearchParams(location.search).has('registered')) {
     message('Account created. You can now log in.');
   }

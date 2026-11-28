@@ -2,7 +2,7 @@
 
 A responsive task dashboard with a simple FastAPI/MySQL authentication system. The frontend uses HTML, CSS, JavaScript, jQuery, and Bootstrap.
 
-**Implemented:** signup, login, logout, current-user lookup, forgot password, and password reset. Authentication persists in MySQL. **Tasks still use browser localStorage**, scoped by user ID; there is no task API or database task table yet. Authentication protects API sessions; browser task data is not encrypted or suitable for sensitive information on shared devices.
+**Implemented:** signup, login, logout, password recovery, and a complete account-owned task workflow backed by MySQL. Tasks persist across browsers and devices connected to the same backend. Search, status filters, date views, sorting, and progress summaries work on the saved task list.
 
 ## Features
 
@@ -11,8 +11,11 @@ A responsive task dashboard with a simple FastAPI/MySQL authentication system. T
 - Reset links expire after 30 minutes, can be used once, and revoke all sessions and reset links for that user after a successful password change.
 - Frontend and server-side validation; passwords require 8-128 characters with at least one ASCII letter and number. Passwords are never trimmed.
 - Argon2 password hashing; only SHA-256 hashes of random session and reset tokens are stored in MySQL.
-- Exact-origin checks on POST requests, restricted CORS, JSON-only requests, request-size limits, and simple per-IP rate limits.
-- Dashboard with task creation, editing, completion, deletion, notes, priorities, due dates, search, filters, and sorting.
+- Origin checks on all task and account mutations, restricted CORS, JSON-only requests, request-size limits, and simple per-IP rate limits.
+- Dashboard with task creation, editing, completion/reopening, deletion, bulk completed-task clearing, notes, priorities, due dates, search, filters, and sorting.
+- Today, overdue, upcoming, and completed views; live totals and progress.
+- Refresh and automatic reload when returning to the tab; clear loading/error states and expired-session handling.
+- Retry-safe import of old browser tasks and JSON export of saved tasks. Imports keep the original browser data unchanged.
 
 ## Local requirements and ports
 
@@ -22,7 +25,7 @@ A responsive task dashboard with a simple FastAPI/MySQL authentication system. T
 - FastAPI: **http://localhost:8000** (Uvicorn default).
 - MySQL: **127.0.0.1:3306** (default database port).
 
-Use the same hostname for frontend and API cookies. The frontend automatically uses its own hostname for port 8000. When `FRONTEND_ORIGIN` uses `localhost` or `127.0.0.1`, the backend accepts both loopback aliases on that configured port. Other origins stay restricted. Browser task storage and cookies remain separate for each hostname.
+Use the same hostname for frontend and API cookies. The frontend automatically uses its own hostname for port 8000. When `FRONTEND_ORIGIN` uses `localhost` or `127.0.0.1`, the backend accepts both loopback aliases on that configured port. Other origins stay restricted. Legacy browser task storage and cookies remain separate for each hostname; database tasks are shared by the account.
 
 ## Setup
 
@@ -89,9 +92,15 @@ python -m uvicorn app.main:app --reload --host 127.0.0.1
 
 API documentation: [http://localhost:8000/docs](http://localhost:8000/docs).
 
-POST requests require `Content-Type: application/json`. Browser requests must originate from the configured `FRONTEND_ORIGIN` or the API itself (so Swagger at `/docs` works). Native CLI/API clients such as curl and Postman may omit `Origin`. Explicit untrusted origins, `Origin: null`, and originless requests marked cross-site by the browser are rejected.
+POST, PUT, and PATCH requests require `Content-Type: application/json`. Browser requests must originate from the configured `FRONTEND_ORIGIN` or the API itself (so Swagger at `/docs` works). Native CLI/API clients such as curl and Postman may omit `Origin`. Explicit untrusted origins, `Origin: null`, and originless requests marked cross-site by the browser are rejected.
 
-### 4. Start the frontend
+### 4. Open the app (single server recommended)
+
+Open [http://127.0.0.1:8000/login.html](http://127.0.0.1:8000/login.html). FastAPI serves the public frontend folder alongside the API, so no second server is required. Set `FRONTEND_ORIGIN=http://127.0.0.1:8000` in `backend/.env` and restart the backend if password-reset links should also point to this single-server address. The frontend and Swagger can make same-origin requests without additional CORS configuration.
+
+Startup automatically adds the new `tasks` table. Existing user, session, and password-reset tables and records are preserved.
+
+### Optional: serve the frontend separately
 
 Open a second terminal in the project root:
 
@@ -113,9 +122,9 @@ Serve **only the frontend folder**, never the repository root or backend folder:
 5. To recover access, choose **Forgot password?**, enter your email, and follow the reset link.
 6. Enter and confirm a new password, then log in again. Previous sessions and other reset links stop working.
 
-Task lists are scoped to the user's database ID in localStorage, remain after logout, and do not synchronize between browsers/devices. Old anonymous demo tasks are not automatically imported. The dashboard checks its session on focus, visibility changes, browser-history restoration, and every minute while visible. Revoked sessions return to login; a different logged-in account reloads the dashboard with that account’s data.
+Tasks are saved in MySQL and scoped to the authenticated account. Import browser tasks copies old tasks for the current user from this browser origin; retries do not create duplicates and the original data is retained. Use Refresh to retrieve changes from other tabs/devices, or return to the tab when no editor is open. Export tasks downloads a JSON snapshot. The dashboard checks its session on focus, visibility changes, browser-history restoration, and every minute while visible. Revoked sessions return to login; a different logged-in account reloads the dashboard with that account’s data.
 
-Tasks refresh their date views across local midnight. Due dates support calendar dates from `0001-01-01` to `9999-12-31`, including past dates; incomplete past tasks are marked overdue. Undated tasks sort last. Changes synchronize between tabs for the same user and origin; simultaneous edits to the same task still use the last saved value. If stored task data cannot be read, editing is disabled to avoid overwriting it.
+Tasks refresh their date views across local midnight. Due dates support MySQL calendar dates from `1000-01-01` to `9999-12-31`, including past dates; incomplete past tasks are marked overdue. Undated tasks sort last. Simultaneous edits to the same task use the last saved value. Unreadable legacy browser data cannot overwrite database tasks.
 
 ## Password reset delivery
 
@@ -150,6 +159,7 @@ Before public deployment, use HTTPS, set `COOKIE_SECURE=true`, configure real SM
 | --- | --- |
 | `users` | Integer primary key, name, unique normalized email, Argon2 password hash, UTC creation time. |
 | `auth_sessions` | Hashed token primary key, user foreign key, indexed UTC expiry. Sessions expire after 24 hours. |
+| `tasks` | UUID primary key, account owner, title, notes, priority, optional due date, completion, UTC creation time, and optional browser import ID (unique per account). |
 | `password_reset_tokens` | Hashed token primary key, user foreign key, indexed UTC expiry. Reset links expire after 30 minutes. |
 
 Foreign keys cascade on user deletion. Password reset deletes all that user's sessions and reset tokens in the same transaction. Reset processing locks the user row to serialize concurrent reset attempts on MySQL. Expired rows are rejected during authentication/reset and are cleaned during subsequent login/reset-link requests.
@@ -169,6 +179,22 @@ All endpoints are under `/api/auth`. Send cookies with requests (`xhrFields: { w
 
 Invalid fields return 422 with an `errors` array; invalid credentials/session return 401; invalid/expired reset links return 400; duplicate signup returns 409. Throttled requests return 429. Limits per client IP per 15 minutes: signup 10, login 20, reset-link requests 5, password resets 10. These counters reset when the server restarts.
 
+### Task API
+
+All task endpoints require a valid session cookie. Responses never include another account's tasks. An unknown task or a task owned by another account returns 404.
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| GET | `/api/tasks` | List your tasks, newest first. |
+| POST | `/api/tasks` | Create a task (201). |
+| PUT | `/api/tasks/{id}` | Replace editable task fields. |
+| PATCH | `/api/tasks/{id}` | Update `completed` only. |
+| DELETE | `/api/tasks/{id}` | Delete a task (204). |
+| DELETE | `/api/tasks/completed` | Delete your completed tasks (204). |
+| POST | `/api/tasks/import` | Import one old browser task with a stable `legacy_id`; repeating it returns the existing task. |
+
+Create/update fields: `title` (trimmed, 1–120 characters), `notes` (up to 500), `priority` (`low`, `medium`, `high`), `due` (ISO calendar date from year 1000, or null), and `completed` (boolean). Defaults are empty notes, medium priority, no due date, and active. Unknown fields are rejected. Creation timestamps are returned as UTC ISO strings with `Z`. Calendar dates use the browser's local date in dashboard views.
+
 ## Project structure
 
 ```text
@@ -186,7 +212,7 @@ to-do-list-manager/
 |       |-- config.js              # Local API URL
 |       |-- auth.js                # Account forms and frontend validation
 |       |-- session.js             # Current-user check and logout
-|       `-- app.js                 # Browser-based task operations
+|       `-- app.js                 # API-backed task operations
 |-- backend/
 |   |-- .env.example
 |   |-- requirements.txt
@@ -204,7 +230,7 @@ to-do-list-manager/
 |   |   `-- routes/
 |   |       |-- __init__.py
 |   |       |-- auth.py
-|   |       `-- tasks.py            # Reserved, still empty
+|   |       `-- tasks.py            # Account-owned task API
 |   `-- tests/
 |       `-- test_auth.py
 |-- .gitattributes
@@ -225,9 +251,9 @@ Install development dependencies and Chromium once, from the project root:
 
 On macOS/Linux, use `backend/.venv/bin/python` instead. Pytest works from the root or backend folder. The default suite runs API and browser tests, skipping the real-MySQL check unless explicitly enabled. For API tests alone, use `python -m pytest backend/tests -q` from the root with the virtual environment active.
 
-API tests use isolated SQLite and captured email delivery. Browser tests launch Chromium with isolated storage, a temporary frontend server, controlled dates, and mocked authentication transport. They download the same jQuery/Bootstrap versions used by the app into ignored `.qa-cache/` once and reuse them; internet access is needed on the first run. Font requests are suppressed for repeatable browser tests. If a corporate TLS proxy prevents Python from downloading the assets, populate `.qa-cache/jquery.js`, `bootstrap.css`, and `bootstrap.js` from the CDN URLs in `frontend/tests/support.py` using your trusted system downloader.
+API tests use isolated SQLite and captured email delivery. Browser tests launch Chromium with isolated storage, a temporary frontend server, controlled dates, and mocked authentication and task APIs. They download the same jQuery/Bootstrap versions used by the app into ignored `.qa-cache/` once and reuse them; internet access is needed on the first run. Font requests are suppressed for repeatable browser tests. If a corporate TLS proxy prevents Python from downloading the assets, populate `.qa-cache/jquery.js`, `bootstrap.css`, and `bootstrap.js` from the CDN URLs in `frontend/tests/support.py` using your trusted system downloader.
 
-Coverage includes past/present/future dates in three time zones, midnight refresh, leap days, year boundaries, invalid dates, task CRUD, search/filter/sort, persistence, browser-tab updates, storage failures, text escaping, authentication forms, session revocation, reset links, and responsive layouts at 320/375/768/1366 pixels. Screenshots are generated in ignored `test-results/`.
+Coverage includes past/present/future dates in three time zones, midnight refresh, leap days, year boundaries, invalid dates, task CRUD, search/filter/sort, persistence, refreshing tasks across browser tabs, legacy-import errors, API saves with full browser storage, text escaping, authentication forms, session revocation, reset links, and responsive layouts at 320/375/768/1366 pixels. Screenshots are generated in ignored `test-results/`.
 
 To include an actual browser/API/MySQL check using your existing `.env`, in PowerShell:
 
@@ -252,7 +278,7 @@ See [QA.md](QA.md) for the review findings, fixes, evidence, and limitations.
 | Expired/invalid reset link | Request a new link; previously used links and links older than 30 minutes will fail. |
 | Too many attempts | Wait 15 minutes; development limits are per IP. |
 | Styles or buttons fail to load | Check CDN access and the browser console. |
-| Tasks disappear | Use the same account, browser profile, hostname, and port; browser data may have been cleared. |
+| Old browser tasks missing | Sign in on the same browser origin used by the previous version, then choose Import browser tasks. New tasks are stored in MySQL. |
 
 ## License
 
